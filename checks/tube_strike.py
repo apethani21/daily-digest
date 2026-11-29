@@ -1,6 +1,7 @@
 import logging
 import re
 from datetime import date, datetime, timedelta
+from html import escape
 from zoneinfo import ZoneInfo
 
 import requests
@@ -16,11 +17,18 @@ MONTH_MAP = {
     "september": 9, "october": 10, "november": 11, "december": 12,
 }
 
+WEEKDAYS = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+
 _WEEKDAY_PAT = r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)"
 _DATE_PAT = re.compile(
     rf"\b({_WEEKDAY_PAT})\s+(\d{{1,2}})\s+([A-Za-z]+)(?:\s+(\d{{4}}))?\s+UPCOMING\b",
     re.IGNORECASE,
 )
+
+# Calendar rows/badges that are not an active strike. Anything else (upcoming,
+# live, active, or a badge type we haven't seen yet) is treated as a strike date.
+_INACTIVE_ROW_CLASSES = {"ts-past", "ts-suspended"}
+_INACTIVE_BADGE_CLASSES = {"ts-badge-past", "ts-badge-suspended", "ts-badge-normal"}
 
 
 def _parse_date_text(text):
@@ -39,14 +47,19 @@ def _parse_date_text(text):
     if m:
         month = MONTH_MAP.get(m.group(2).lower())
         if month:
+            # The weekday pins down the year, so an old date can't roll forward a year
+            wd = re.search(_WEEKDAY_PAT, text, re.IGNORECASE)
+            weekday = WEEKDAYS.index(wd.group(0).lower()) if wd else None
             today = datetime.now(LONDON_TZ).date()
             for year in (today.year, today.year + 1):
                 try:
                     d = date(year, month, int(m.group(1)))
-                    if d >= today - timedelta(days=30):
-                        return d
                 except ValueError:
-                    pass
+                    continue
+                if weekday is not None and d.weekday() != weekday:
+                    continue
+                if d >= today - timedelta(days=30):
+                    return d
     return None
 
 
@@ -55,7 +68,7 @@ def _parse_page(soup, url):
 
     last_updated = None
     m = re.search(
-        r"Last\s+updated[:\s]+(\d{1,2}\s+[A-Za-z]+\s+\d{4})",
+        r"(?:Last\s+)?updated[:\s]+(\d{1,2}\s+[A-Za-z]+\s+\d{4}(?:,\s*\d{1,2}:\d{2}(?:\s*(?:GMT|BST))?)?)",
         full_text,
         re.IGNORECASE,
     )
@@ -63,15 +76,19 @@ def _parse_page(soup, url):
         last_updated = m.group(1)
 
     update_note = None
-    for p in soup.find_all("p"):
-        p_text = p.get_text(" ", strip=True)
-        strong = p.find("strong")
-        strong_text = strong.get_text(strip=True) if strong else ""
-        if re.match(r"^Update\s*\(", strong_text, re.IGNORECASE) or re.match(
-            r"^Update\s*\(", p_text, re.IGNORECASE
-        ):
-            update_note = p_text
-            break
+    talks_el = soup.find(class_="ts-talks-update")
+    if talks_el:
+        update_note = talks_el.get_text(" ", strip=True)
+    else:
+        for p in soup.find_all("p"):
+            p_text = p.get_text(" ", strip=True)
+            strong = p.find("strong")
+            strong_text = strong.get_text(strip=True) if strong else ""
+            if re.match(r"^Update\s*\(", strong_text, re.IGNORECASE) or re.match(
+                r"^Update\s*\(", p_text, re.IGNORECASE
+            ):
+                update_note = p_text
+                break
 
     strikes = []
 
@@ -80,11 +97,15 @@ def _parse_page(soup, url):
         for row in cal_rows:
             label_el = row.find(class_="ts-cal-label")
             blurb_el = row.find(class_="ts-cal-pattern")
-            badge_el = row.find(class_="ts-badge-upcoming")
-            if not label_el or not badge_el:
+            badge_el = row.find(class_="ts-badge")
+            if not label_el:
+                continue
+            badge_classes = set(badge_el.get("class", [])) if badge_el else set()
+            if _INACTIVE_ROW_CLASSES & set(row.get("class", [])) or _INACTIVE_BADGE_CLASSES & badge_classes:
                 continue
             day_label = label_el.get_text(" ", strip=True)
-            day_label = re.sub(r"\s*UPCOMING\s*", "", day_label, flags=re.IGNORECASE).strip()
+            if badge_el:
+                day_label = day_label.replace(badge_el.get_text(" ", strip=True), "").strip()
             d = _parse_date_text(day_label)
             if d:
                 blurb = blurb_el.get_text(" ", strip=True) if blurb_el else ""
@@ -113,28 +134,45 @@ def _parse_page(soup, url):
                 if d and d not in seen:
                     seen.add(d)
                     strikes.append({"date": d, "day_label": day_label, "blurb": ""})
+            if not strikes:
+                # No known calendar markup and no dates in the text: the layout has
+                # changed, so fail loudly rather than report "no strikes".
+                raise ValueError("strike calendar not found on page — layout may have changed")
 
     strikes.sort(key=lambda s: s["date"])
 
     line_impact = None
-    impact_el = soup.find("div", class_="ts-lines-affected-bad")
-    if impact_el:
-        line_impact = impact_el.get_text(" ", strip=True)
+    impact_box = soup.find("div", class_="ts-impact-box")
+    if impact_box:
+        impact_lines = []
+        for row in impact_box.find_all(class_="ts-impact-row"):
+            name_el = row.find(class_="ts-impact-line-name")
+            status_el = row.find(class_="ts-impact-status")
+            if name_el and status_el:
+                impact_lines.append({
+                    "line": name_el.get_text(" ", strip=True),
+                    "status": status_el.get_text(" ", strip=True),
+                })
+        if impact_lines:
+            heading_el = impact_box.find(["h2", "h3"])
+            footnote_el = impact_box.find(class_="ts-impact-footnote")
+            line_impact = {
+                "heading": heading_el.get_text(" ", strip=True) if heading_el else "Likely Tube impact",
+                "lines": impact_lines,
+                "footnote": footnote_el.get_text(" ", strip=True) if footnote_el else None,
+            }
 
-    running_normally = None
-    lines_box = soup.find("div", class_="ts-lines-box")
-    if lines_box:
-        box_text = lines_box.get_text(" ", strip=True)
-        m = re.search(r"Running normally[:\s]+(.+)", box_text, re.IGNORECASE)
-        if m:
-            running_normally = m.group(1).strip().rstrip(".")
+    expected_to_run = None
+    run_el = soup.find(class_="ts-expected-run-body")
+    if run_el:
+        expected_to_run = (run_el.find("p") or run_el).get_text(" ", strip=True)
 
     return {
         "upcoming_strikes": strikes,
         "last_updated": last_updated,
         "update_note": update_note,
         "line_impact": line_impact,
-        "running_normally": running_normally,
+        "expected_to_run": expected_to_run,
         "source_url": url,
     }
 
@@ -168,38 +206,52 @@ def build_section_rows(data):
     last_updated = data["last_updated"] or "unknown"
     update_note = data["update_note"]
     line_impact = data.get("line_impact")
-    running_normally = data.get("running_normally")
+    expected_to_run = data.get("expected_to_run")
     source_url = data["source_url"]
 
     date_rows = ""
     for s in strikes:
         blurb_html = ""
         if s.get("blurb"):
-            blurb_html = f'<div style="font-size:12px;color:#64748b;margin-top:2px">{s["blurb"]}</div>'
+            blurb_html = f'<div style="font-size:12px;color:#64748b;margin-top:2px">{escape(s["blurb"])}</div>'
         date_rows += f"""
             <tr>
               <td style="padding:10px 24px;border-bottom:1px solid #f1f5f9">
-                <span style="font-size:13px;font-weight:600;color:#1e293b">{s['day_label']}</span>
+                <span style="font-size:13px;font-weight:600;color:#1e293b">{escape(s['day_label'])}</span>
                 {blurb_html}
               </td>
             </tr>"""
 
     lines_html = ""
-    if line_impact or running_normally:
-        impact_row = ""
+    if line_impact or expected_to_run:
+        impact_rows = ""
         if line_impact:
-            impact_row = f"""
+            impact_rows = f"""
               <tr>
-                <td style="padding:10px 24px 6px;font-size:12px;color:#475569">
-                  <strong style="color:#dc2626">Affected:</strong> {line_impact}
+                <td style="padding:10px 24px 4px;font-size:12px;font-weight:600;color:#1e293b">
+                  {escape(line_impact['heading'])}
                 </td>
               </tr>"""
-        normal_row = ""
-        if running_normally:
-            normal_row = f"""
+            for li in line_impact["lines"]:
+                impact_rows += f"""
               <tr>
-                <td style="padding:4px 24px 12px;font-size:12px;color:#475569">
-                  <strong style="color:#16a34a">Running normally:</strong> {running_normally}
+                <td style="padding:3px 24px;font-size:12px;color:#475569">
+                  <strong style="color:#dc2626">{escape(li['line'])}:</strong> {escape(li['status'])}
+                </td>
+              </tr>"""
+            if line_impact.get("footnote"):
+                impact_rows += f"""
+              <tr>
+                <td style="padding:4px 24px 2px;font-size:11px;color:#94a3b8">
+                  {escape(line_impact['footnote'])}
+                </td>
+              </tr>"""
+        run_row = ""
+        if expected_to_run:
+            run_row = f"""
+              <tr>
+                <td style="padding:8px 24px 4px;font-size:12px;color:#475569">
+                  <strong style="color:#16a34a">Expected to run:</strong> {escape(expected_to_run)}
                 </td>
               </tr>"""
         lines_html = f"""
@@ -207,8 +259,9 @@ def build_section_rows(data):
         <tr>
           <td style="background:white">
             <table width="100%" cellpadding="0" cellspacing="0">
-              {impact_row}
-              {normal_row}
+              {impact_rows}
+              {run_row}
+              <tr><td style="height:10px"></td></tr>
             </table>
           </td>
         </tr>"""
@@ -222,7 +275,7 @@ def build_section_rows(data):
             <table width="100%" cellpadding="0" cellspacing="0">
               <tr>
                 <td style="padding:10px 24px 14px;font-size:12px;color:#64748b">
-                  ⚠&nbsp; {update_note}
+                  ⚠&nbsp; {escape(update_note)}
                 </td>
               </tr>
             </table>
@@ -252,7 +305,7 @@ def build_section_rows(data):
         <table width="100%" cellpadding="0" cellspacing="0">
           <tr>
             <td style="padding:6px 24px 12px;font-size:11px;color:#94a3b8">
-              Source: {source_url} (last updated: {last_updated})
+              Source: {escape(source_url)} (last updated: {escape(last_updated)})
               &nbsp;&middot;&nbsp; Always check tfl.gov.uk before travelling.
             </td>
           </tr>
@@ -280,7 +333,7 @@ def build_plain_section(data):
     last_updated = data["last_updated"] or "unknown"
     update_note = data["update_note"]
     line_impact = data.get("line_impact")
-    running_normally = data.get("running_normally")
+    expected_to_run = data.get("expected_to_run")
     source_url = data["source_url"]
 
     n = len(strikes)
@@ -291,9 +344,14 @@ def build_plain_section(data):
             lines.append(f"    {s['blurb']}")
     if line_impact:
         lines.append("")
-        lines.append(f"  Affected: {line_impact}")
-    if running_normally:
-        lines.append(f"  Running normally: {running_normally}")
+        lines.append(f"  {line_impact['heading']}")
+        for li in line_impact["lines"]:
+            lines.append(f"    {li['line']}: {li['status']}")
+        if line_impact.get("footnote"):
+            lines.append(f"    ({line_impact['footnote']})")
+    if expected_to_run:
+        lines.append("")
+        lines.append(f"  Expected to run: {expected_to_run}")
     if update_note:
         lines.append("")
         lines.append(f"  ⚠ {update_note}")
