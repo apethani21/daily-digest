@@ -1,16 +1,15 @@
 import io
 import logging
 from datetime import datetime, timedelta
-from pathlib import Path
 from zoneinfo import ZoneInfo
 
 import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.dates as mdates
-import requests
 
-from checks import CheckResult
+from checks import CheckResult, fetch_with_retry
+from checks import section_header as make_section_header
 
 LONDON_TZ = ZoneInfo("Europe/London")
 
@@ -93,19 +92,6 @@ def pollen_level(pollen_type, value):
     return 5
 
 
-def fetch_with_retry(url, params, retries=1):
-    for attempt in range(retries + 1):
-        try:
-            r = requests.get(url, params=params, timeout=10)
-            r.raise_for_status()
-            return r.json()
-        except requests.RequestException as e:
-            if attempt < retries:
-                logging.warning(f"Request failed (attempt {attempt + 1}), retrying: {e}")
-            else:
-                raise
-
-
 def fetch_location_data(lat, lon, include_pollen=False):
     today = datetime.now(LONDON_TZ).strftime("%Y-%m-%d")
     tomorrow = (datetime.now(LONDON_TZ) + timedelta(days=1)).strftime("%Y-%m-%d")
@@ -123,7 +109,8 @@ def fetch_location_data(lat, lon, include_pollen=False):
             "end_date": tomorrow,
             "timezone": "Europe/London",
         },
-    )
+        retries=1,
+    ).json()
 
 
 def extract_forecast(data, hours):
@@ -290,15 +277,7 @@ def build_section_rows(locations, pollen, uv_index, dust, config, chart_png_avai
     uv_hit = uv_index is not None and uv_index >= t.get("uv_index_max", 6)
     dust_hit = dust is not None and dust >= t.get("dust_max", 20)
 
-    section_header = """
-    <tr>
-      <td style="background:#f8fafc;padding:10px 24px 10px 21px;
-                 border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;
-                 border-left:3px solid #16a34a">
-        <p style="margin:0;font-size:11px;font-weight:700;color:#64748b;
-                  text-transform:uppercase;letter-spacing:0.08em">Air Quality &amp; Pollen</p>
-      </td>
-    </tr>"""
+    section_header = make_section_header("Air Quality &amp; Pollen", "#16a34a")
 
     aq_section = ""
     if aqi_hit:

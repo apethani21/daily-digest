@@ -1,11 +1,8 @@
-import logging
-import time
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-import requests
-
-from checks import CheckResult
+from checks import CheckResult, fetch_with_retry
+from checks import section_header as make_section_header
 
 LONDON_TZ = ZoneInfo("Europe/London")
 
@@ -80,17 +77,9 @@ def fetch_forecast(lat, lon, days, retries=2):
         "timezone": "Europe/London",
         "forecast_days": days,
     }
-    for attempt in range(retries + 1):
-        try:
-            r = requests.get("https://api.open-meteo.com/v1/forecast", params=params, timeout=20)
-            r.raise_for_status()
-            return r.json()
-        except Exception as e:
-            if attempt < retries:
-                logging.warning(f"Weather fetch failed (attempt {attempt + 1}), retrying: {e}")
-                time.sleep(3)
-            else:
-                raise
+    return fetch_with_retry(
+        "https://api.open-meteo.com/v1/forecast", params, retries=retries, timeout=20
+    ).json()
 
 
 def extract_intraday(data):
@@ -186,21 +175,11 @@ def build_section_rows(days_data, intraday_data, location_name):
             {precip_html}
           </td>"""
 
-    section_header = f"""
-    <tr>
-      <td style="background:#f8fafc;padding:10px 24px 10px 21px;
-                 border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;
-                 border-left:3px solid #0891b2">
-        <p style="margin:0;font-size:11px;font-weight:700;color:#64748b;
-                  text-transform:uppercase;letter-spacing:0.08em">
-          ☁️ {location_name} Forecast
-          <span style="font-weight:400;text-transform:none;letter-spacing:0;
-                       margin-left:8px;font-size:11px;color:#94a3b8">
-            {now.strftime('%-d %b')} &middot; {now.strftime('%H:%M')} {tz_label}
-          </span>
-        </p>
-      </td>
-    </tr>"""
+    section_header = make_section_header(
+        f"☁️ {location_name} Forecast",
+        "#0891b2",
+        f"{now.strftime('%-d %b')} &middot; {now.strftime('%H:%M')} {tz_label}",
+    )
 
     return f"""
     {section_header}

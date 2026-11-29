@@ -4,10 +4,10 @@ from datetime import date, datetime, timedelta
 from html import escape
 from zoneinfo import ZoneInfo
 
-import requests
 from bs4 import BeautifulSoup
 
-from checks import CheckResult
+from checks import CheckResult, fetch_with_retry
+from checks import section_header as make_section_header
 
 LONDON_TZ = ZoneInfo("Europe/London")
 
@@ -179,15 +179,7 @@ def _parse_page(soup, url):
 
 def _failure_result():
     plain = "⚠ Tube strike data could not be retrieved — check tfl.gov.uk manually."
-    rows_html = """
-    <tr>
-      <td style="background:#f8fafc;padding:10px 24px 10px 21px;
-                 border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;
-                 border-left:3px solid #dc2626">
-        <p style="margin:0;font-size:11px;font-weight:700;color:#64748b;
-                  text-transform:uppercase;letter-spacing:0.08em">🚇 Tube Strikes</p>
-      </td>
-    </tr>
+    rows_html = make_section_header("🚇 Tube Strikes", "#dc2626") + """
     <tr>
       <td style="background:white;padding:12px 24px;font-size:13px;color:#64748b">
         ⚠ Tube strike data could not be retrieved — check tfl.gov.uk manually.
@@ -283,21 +275,9 @@ def build_section_rows(data):
         </tr>"""
 
     n = len(strikes)
-    section_header = f"""
-    <tr>
-      <td style="background:#f8fafc;padding:10px 24px 10px 21px;
-                 border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;
-                 border-left:3px solid #dc2626">
-        <p style="margin:0;font-size:11px;font-weight:700;color:#64748b;
-                  text-transform:uppercase;letter-spacing:0.08em">
-          🚇 Tube Strikes
-          <span style="font-weight:400;text-transform:none;letter-spacing:0;
-                       margin-left:8px;font-size:11px;color:#94a3b8">
-            {n} date{'s' if n != 1 else ''} upcoming
-          </span>
-        </p>
-      </td>
-    </tr>"""
+    section_header = make_section_header(
+        "🚇 Tube Strikes", "#dc2626", f"{n} date{'s' if n != 1 else ''} upcoming"
+    )
 
     source_html = f"""
     <tr>
@@ -373,8 +353,7 @@ def run(config) -> CheckResult:
     logging.info(f"Tube strike check: scraping {url}")
 
     try:
-        resp = requests.get(url, timeout=10)
-        resp.raise_for_status()
+        resp = fetch_with_retry(url)
     except Exception as e:
         logging.warning(f"Tube strike check: scraping failed — {e}")
         return _failure_result()

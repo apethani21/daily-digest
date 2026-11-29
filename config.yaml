@@ -43,6 +43,12 @@ holidays:
     - calendar: "XHEL"
       label: "Nasdaq Helsinki (Finland)"
 
+  clock_changes:      # daylight saving changes, flagged lookahead_days in advance
+    - tz: "Europe/London"
+      label: "London"
+    - tz: "America/New_York"
+      label: "New York"
+
 tube_strike:
   url: "https://tubenotifications.co.uk/tube-strikes"
   lookahead_days: 7

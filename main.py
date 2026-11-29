@@ -35,12 +35,15 @@ def setup_logging(verbose=False):
     formatter = logging.Formatter(fmt, datefmt)
     file_handler = TimedRotatingFileHandler(LOG_FILE, when="D", backupCount=30)
     file_handler.setFormatter(formatter)
-    console_handler = logging.StreamHandler(sys.stdout)
-    console_handler.setFormatter(formatter)
     root = logging.getLogger()
     root.setLevel(logging.DEBUG if verbose else logging.INFO)
     root.addHandler(file_handler)
-    root.addHandler(console_handler)
+    # Only echo to the console when run interactively; under cron, stdout goes to
+    # cron.log, which would otherwise duplicate digest.log and never rotate.
+    if sys.stdout.isatty():
+        console_handler = logging.StreamHandler(sys.stdout)
+        console_handler.setFormatter(formatter)
+        root.addHandler(console_handler)
 
 
 def load_env():

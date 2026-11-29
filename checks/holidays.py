@@ -1,12 +1,12 @@
 import logging
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
 import exchange_calendars as xcals
 import pandas as pd
-import requests
 
-from checks import CheckResult
+from checks import CheckResult, fetch_with_retry
+from checks import section_header as make_section_header
 
 LONDON_TZ = ZoneInfo("Europe/London")
 
@@ -15,11 +15,17 @@ try:
 except ImportError:
     InvalidCalendarName = ValueError
 
+# Event type -> (badge background, badge text colour, badge label, legend description)
+BADGES = {
+    "bank": ("#7c3aed", "white", "UK Bank Holiday", None),
+    "closed": ("#e0f2fe", "#0369a1", "Closed", "Exchange closure"),
+    "early": ("#fef3c7", "#b45309", "Early close", "Shortened session"),
+    "clocks": ("#e2e8f0", "#334155", "Clocks", "Daylight saving change"),
+}
+
 
 def fetch_uk_bank_holidays(url, division):
-    r = requests.get(url, timeout=10)
-    r.raise_for_status()
-    return r.json()[division]["events"]
+    return fetch_with_retry(url).json()[division]["events"]
 
 
 def get_bank_holiday_events(config, window_start, window_end):
@@ -34,18 +40,10 @@ def get_bank_holiday_events(config, window_start, window_end):
     return events
 
 
-def get_exchange_holiday_events(config, window_start, window_end):
-    weekdays = []
-    current = window_start
-    while current <= window_end:
-        if current.weekday() < 5:
-            weekdays.append(current)
-        current += timedelta(days=1)
-
-    events = {}
+def load_calendars(config):
+    calendars = []
     for exchange in config["exchanges"]:
         calendar_name = exchange["calendar"]
-        label = exchange["label"]
         try:
             cal = xcals.get_calendar(calendar_name)
         except InvalidCalendarName:
@@ -54,7 +52,20 @@ def get_exchange_holiday_events(config, window_start, window_end):
         except Exception as e:
             logging.warning(f"Failed to load calendar '{calendar_name}': {e} — skipping")
             continue
+        calendars.append((exchange["label"], calendar_name, cal))
+    return calendars
 
+
+def get_exchange_holiday_events(calendars, window_start, window_end):
+    weekdays = []
+    current = window_start
+    while current <= window_end:
+        if current.weekday() < 5:
+            weekdays.append(current)
+        current += timedelta(days=1)
+
+    events = {}
+    for label, calendar_name, cal in calendars:
         try:
             holiday_names = cal.regular_holidays.holidays(
                 start=pd.Timestamp(window_start),
@@ -85,53 +96,184 @@ def get_exchange_holiday_events(config, window_start, window_end):
     return events
 
 
-def _date_block_html(d, bank_holidays, exchange_events):
-    day_label = d.strftime("%A")
-    date_label = d.strftime("%-d %B %Y")
-    rows_html = ""
+def get_exchange_early_closes(calendars, window_start, window_end):
+    start, end = pd.Timestamp(window_start), pd.Timestamp(window_end)
+    events = {}
+    for label, calendar_name, cal in calendars:
+        try:
+            early = cal.early_closes
+            early = early[(early >= start) & (early <= end)]
+        except Exception as e:
+            logging.warning(f"Failed to get early closes for '{calendar_name}': {e}")
+            continue
+        if early.empty:
+            continue
 
-    if d in bank_holidays:
-        rows_html += f"""
+        names = {}
+        for _, rules in cal.special_closes:
+            try:
+                names.update(rules.holidays(start, end, return_name=True).to_dict())
+            except Exception:
+                pass
+
+        for ts in early:
+            close = cal.session_close(ts)
+            close_time = close.tz_convert(cal.tz).strftime("%H:%M %Z")
+            if str(cal.tz) != "Europe/London":
+                close_time += f" ({close.tz_convert(LONDON_TZ).strftime('%H:%M')} London)"
+            events.setdefault(ts.date(), []).append((label, names.get(ts, "Early close"), close_time))
+
+    logging.info(f"Exchange early-close dates found: {len(events)}")
+    return events
+
+
+def _hours_text(delta):
+    hours = abs(delta.total_seconds()) / 3600
+    return f"{hours:g} hour{'s' if hours != 1 else ''}"
+
+
+def _clock_change_on(d, tz):
+    """Describe the daylight saving change in tz on local date d, or None."""
+    nxt = d + timedelta(days=1)
+    midnight = datetime(d.year, d.month, d.day, tzinfo=tz)
+    next_midnight = datetime(nxt.year, nxt.month, nxt.day, tzinfo=tz)
+    before, after = midnight.utcoffset(), next_midnight.utcoffset()
+    if before == after:
+        return None
+
+    # Step through the day in UTC to find when the offset switches
+    t = midnight.astimezone(timezone.utc)
+    end = next_midnight.astimezone(timezone.utc)
+    while t < end and t.astimezone(tz).utcoffset() == before:
+        t += timedelta(minutes=15)
+    old_name = (t - timedelta(minutes=15)).astimezone(tz).tzname()
+    new_name = t.astimezone(tz).tzname()
+    return {
+        "direction": "forward" if after > before else "back",
+        "shift": _hours_text(after - before),
+        "from": f"{(t + before):%H:%M} {old_name}",
+        "to": f"{(t + after):%H:%M} {new_name}",
+    }
+
+
+def _london_gap_note(d, tz, label):
+    """If the time difference between London and tz changes on d, describe it."""
+    def gap(day):
+        noon = datetime(day.year, day.month, day.day, 12, tzinfo=timezone.utc)
+        return noon.astimezone(LONDON_TZ).utcoffset() - noon.astimezone(tz).utcoffset()
+
+    before, after = gap(d - timedelta(days=1)), gap(d)
+    if before == after:
+        return None
+    if after == timedelta(0):
+        note = f"{label} is now on the same time as London"
+    else:
+        relation = "behind" if after > timedelta(0) else "ahead of"
+        note = f"{label} is now {_hours_text(after)} {relation} London (was {_hours_text(before)})"
+
+    # Mismatched periods (e.g. US changes before the UK) only last a few weeks
+    for i in range(1, 46):
+        day = d + timedelta(days=i)
+        if gap(day) != after:
+            note += f" until {day.strftime('%a %-d %b')}"
+            break
+    return note
+
+
+def get_clock_changes(zones, window_start, window_end):
+    non_london = [z for z in zones if z["tz"] != "Europe/London"]
+    events = {}
+    d = window_start
+    while d <= window_end:
+        for zone in zones:
+            change = _clock_change_on(d, ZoneInfo(zone["tz"]))
+            if not change:
+                continue
+            # A London change shifts the gap to every other zone; any other change only to itself
+            affected = non_london if zone["tz"] == "Europe/London" else [zone]
+            change["label"] = zone["label"]
+            change["notes"] = [
+                note for z in affected if (note := _london_gap_note(d, ZoneInfo(z["tz"]), z["label"]))
+            ]
+            events.setdefault(d, []).append(change)
+        d += timedelta(days=1)
+
+    logging.info(f"Clock changes found: {sum(len(v) for v in events.values())}")
+    return events
+
+
+def _closures(d, ev):
+    """Exchange closures on d, minus LSE when it's already shown as a UK bank holiday."""
+    return [
+        (label, cal_name, name)
+        for label, cal_name, name in ev["closed"].get(d, [])
+        if not (d in ev["bank"] and cal_name == "XLON")
+    ]
+
+
+def _badge(kind, small=False):
+    bg, fg, text, _ = BADGES[kind]
+    if small:
+        size_style = "font-size:10px;padding:2px 7px;"
+    else:
+        size_style = "font-size:11px;padding:2px 8px;margin-right:8px;vertical-align:middle;"
+    return f"""<span style="display:inline-block;background:{bg};color:{fg};{size_style}
+                   font-weight:700;letter-spacing:0.06em;border-radius:3px;
+                   text-transform:uppercase">{text}</span>"""
+
+
+def _event_row(kind, content_html):
+    return f"""
             <tr>
               <td style="padding:10px 24px;border-bottom:1px solid #f1f5f9">
                 <table width="100%" cellpadding="0" cellspacing="0">
                   <tr>
                     <td style="font-size:13px;color:#475569;vertical-align:middle">
-                      <span style="display:inline-block;background:#7c3aed;color:white;
-                                   font-size:11px;font-weight:700;letter-spacing:0.06em;
-                                   padding:2px 8px;border-radius:3px;margin-right:8px;
-                                   text-transform:uppercase;vertical-align:middle">
-                        UK Bank Holiday
-                      </span>
-                      <span style="color:#1e293b;font-weight:500">{bank_holidays[d]}</span>
+                      {_badge(kind)}
+                      {content_html}
                     </td>
                   </tr>
                 </table>
               </td>
             </tr>"""
 
-    if d in exchange_events:
-        for label, calendar_name, holiday_name in exchange_events[d]:
-            if d in bank_holidays and calendar_name == "XLON":
-                continue
+
+_DOT = '<span style="color:#94a3b8;margin:0 6px">&middot;</span>'
+
+
+def _date_block_html(d, ev):
+    rows_html = ""
+
+    if d in ev["bank"]:
+        rows_html += _event_row("bank", f'<span style="color:#1e293b;font-weight:500">{ev["bank"][d]}</span>')
+
+    for label, _, holiday_name in _closures(d, ev):
+        rows_html += _event_row(
+            "closed",
+            f'<span style="color:#1e293b;font-weight:500">{label}</span>{_DOT}'
+            f'<span style="color:#64748b">{holiday_name}</span>',
+        )
+
+    for label, name, close_time in ev["early"].get(d, []):
+        rows_html += _event_row(
+            "early",
+            f'<span style="color:#1e293b;font-weight:500">{label}</span>{_DOT}'
+            f'<span style="color:#64748b">{name}</span>{_DOT}'
+            f'<span style="color:#1e293b">closes {close_time}</span>',
+        )
+
+    for c in ev["clocks"].get(d, []):
+        rows_html += _event_row(
+            "clocks",
+            f'<span style="color:#1e293b;font-weight:500">{c["label"]}</span>{_DOT}'
+            f'<span style="color:#64748b">clocks go {c["direction"]} {c["shift"]}</span>{_DOT}'
+            f'<span style="color:#1e293b">{c["from"]} &rarr; {c["to"]}</span>',
+        )
+        for note in c["notes"]:
             rows_html += f"""
             <tr>
-              <td style="padding:10px 24px;border-bottom:1px solid #f1f5f9">
-                <table width="100%" cellpadding="0" cellspacing="0">
-                  <tr>
-                    <td style="font-size:13px;vertical-align:middle">
-                      <span style="display:inline-block;background:#e0f2fe;color:#0369a1;
-                                   font-size:11px;font-weight:700;letter-spacing:0.06em;
-                                   padding:2px 8px;border-radius:3px;margin-right:8px;
-                                   text-transform:uppercase;vertical-align:middle">
-                        Closed
-                      </span>
-                      <span style="color:#1e293b;font-weight:500">{label}</span>
-                      <span style="color:#94a3b8;margin:0 6px">&middot;</span>
-                      <span style="color:#64748b">{holiday_name}</span>
-                    </td>
-                  </tr>
-                </table>
+              <td style="padding:8px 24px;border-bottom:1px solid #f1f5f9;font-size:12px;color:#64748b">
+                {note}
               </td>
             </tr>"""
 
@@ -139,72 +281,59 @@ def _date_block_html(d, bank_holidays, exchange_events):
         <tr>
           <td style="background:#f8fafc;padding:10px 24px 6px;
                      border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0">
-            <span style="font-size:13px;font-weight:700;color:#1e293b">{day_label}</span>
-            <span style="font-size:13px;color:#64748b;margin-left:6px">{date_label}</span>
+            <span style="font-size:13px;font-weight:700;color:#1e293b">{d.strftime("%A")}</span>
+            <span style="font-size:13px;color:#64748b;margin-left:6px">{d.strftime("%-d %B %Y")}</span>
           </td>
         </tr>
         {rows_html}"""
 
 
-def build_section_rows(exchange_events, bank_holidays, window_start, window_end):
-    all_dates = sorted(set(exchange_events.keys()) | set(bank_holidays.keys()))
+def _all_dates(ev):
+    return sorted(set(ev["bank"]) | set(ev["closed"]) | set(ev["early"]) | set(ev["clocks"]))
 
-    bank_count = len(bank_holidays)
-    exchange_count = sum(
-        1
-        for d, entries in exchange_events.items()
-        for (label, cal_name, _) in entries
-        if not (d in bank_holidays and cal_name == "XLON")
-    )
-    total = bank_count + exchange_count
+
+def build_section_rows(ev, window_start, window_end):
+    all_dates = _all_dates(ev)
+    counts = {
+        "bank": len(ev["bank"]),
+        "closed": sum(len(_closures(d, ev)) for d in ev["closed"]),
+        "early": sum(len(v) for v in ev["early"].values()),
+        "clocks": sum(len(v) for v in ev["clocks"].values()),
+    }
+    total = sum(counts.values())
     summary = f"{total} event{'s' if total != 1 else ''} across {len(all_dates)} day{'s' if len(all_dates) != 1 else ''}"
 
-    date_blocks = "".join(_date_block_html(d, bank_holidays, exchange_events) for d in all_dates)
+    date_blocks = "".join(_date_block_html(d, ev) for d in all_dates)
 
-    legend_html = """
-    <tr>
-      <td style="padding:12px 24px 4px">
+    legend_items = ""
+    for kind, count in counts.items():
+        if not count:
+            continue
+        description = BADGES[kind][3]
+        description_html = (
+            f'<span style="font-size:11px;color:#94a3b8;margin-left:6px">{description}</span>' if description else ""
+        )
+        legend_items += f"""
         <span style="display:inline-flex;align-items:center;margin-right:16px">
-          <span style="display:inline-block;background:#7c3aed;color:white;
-                       font-size:10px;font-weight:700;letter-spacing:0.06em;
-                       padding:2px 7px;border-radius:3px;text-transform:uppercase">
-            UK Bank Holiday
-          </span>
-        </span>
-        <span style="display:inline-flex;align-items:center">
-          <span style="display:inline-block;background:#e0f2fe;color:#0369a1;
-                       font-size:10px;font-weight:700;letter-spacing:0.06em;
-                       padding:2px 7px;border-radius:3px;text-transform:uppercase">
-            Closed
-          </span>
-          <span style="font-size:11px;color:#94a3b8;margin-left:6px">Exchange closure</span>
-        </span>
-      </td>
-    </tr>"""
+          {_badge(kind, small=True)}{description_html}
+        </span>"""
 
-    section_header = f"""
-    <tr>
-      <td style="background:#f8fafc;padding:10px 24px 10px 21px;
-                 border-top:1px solid #e2e8f0;border-bottom:1px solid #e2e8f0;
-                 border-left:3px solid #0369a1">
-        <p style="margin:0;font-size:11px;font-weight:700;color:#64748b;
-                  text-transform:uppercase;letter-spacing:0.08em">
-          Trading &amp; Holidays
-          <span style="font-weight:400;text-transform:none;letter-spacing:0;
-                       margin-left:8px;font-size:11px;color:#94a3b8">
-            {window_start.strftime("%a %-d %b")} &ndash; {window_end.strftime("%a %-d %b %Y")}
-            &nbsp;&middot;&nbsp; {summary}
-          </span>
-        </p>
-      </td>
-    </tr>"""
+    section_header = make_section_header(
+        "Trading &amp; Holidays",
+        "#0369a1",
+        f'{window_start.strftime("%a %-d %b")} &ndash; {window_end.strftime("%a %-d %b %Y")}'
+        f" &nbsp;&middot;&nbsp; {summary}",
+    )
 
     return f"""
     {section_header}
     <tr>
       <td style="background:white">
         <table width="100%" cellpadding="0" cellspacing="0">
-          {legend_html}
+          <tr>
+            <td style="padding:12px 24px 4px">{legend_items}
+            </td>
+          </tr>
           <tr><td style="height:4px"></td></tr>
         </table>
       </td>
@@ -220,18 +349,20 @@ def build_section_rows(exchange_events, bank_holidays, window_start, window_end)
     </tr>"""
 
 
-def build_plain_section(exchange_events, bank_holidays, window_start, window_end):
-    all_dates = sorted(set(exchange_events.keys()) | set(bank_holidays.keys()))
+def build_plain_section(ev, window_start, window_end):
     lines = [f"Window: {window_start.strftime('%a %-d %b')} – {window_end.strftime('%a %-d %b %Y')}", ""]
-    for d in all_dates:
+    for d in _all_dates(ev):
         lines.append(d.strftime("%A %-d %B %Y"))
-        if d in bank_holidays:
-            lines.append(f"  - UK Bank Holiday: {bank_holidays[d]}")
-        if d in exchange_events:
-            for label, calendar_name, holiday_name in exchange_events[d]:
-                if d in bank_holidays and calendar_name == "XLON":
-                    continue
-                lines.append(f"  - {label} closed: {holiday_name}")
+        if d in ev["bank"]:
+            lines.append(f"  - UK Bank Holiday: {ev['bank'][d]}")
+        for label, _, holiday_name in _closures(d, ev):
+            lines.append(f"  - {label} closed: {holiday_name}")
+        for label, name, close_time in ev["early"].get(d, []):
+            lines.append(f"  - {label} early close {close_time}: {name}")
+        for c in ev["clocks"].get(d, []):
+            lines.append(f"  - {c['label']} clocks go {c['direction']} {c['shift']} ({c['from']} → {c['to']})")
+            for note in c["notes"]:
+                lines.append(f"    {note}")
         lines.append("")
     return "\n".join(lines)
 
@@ -248,13 +379,19 @@ def run(config) -> CheckResult:
     bank_holidays = get_bank_holiday_events(hol_config, window_start, window_end)
     logging.info(f"UK bank holidays found: {len(bank_holidays)}")
 
-    exchange_events = get_exchange_holiday_events(hol_config, window_start, window_end)
+    calendars = load_calendars(hol_config)
+    ev = {
+        "bank": bank_holidays,
+        "closed": get_exchange_holiday_events(calendars, window_start, window_end),
+        "early": get_exchange_early_closes(calendars, window_start, window_end),
+        "clocks": get_clock_changes(hol_config.get("clock_changes", []), window_start, window_end),
+    }
 
-    triggered = bool(bank_holidays) or bool(exchange_events)
+    triggered = any(ev.values())
     logging.info(f"Holidays: {'TRIGGERED' if triggered else 'clear'}")
 
-    rows_html = build_section_rows(exchange_events, bank_holidays, window_start, window_end)
-    plain = build_plain_section(exchange_events, bank_holidays, window_start, window_end)
+    rows_html = build_section_rows(ev, window_start, window_end)
+    plain = build_plain_section(ev, window_start, window_end)
 
     return CheckResult(
         triggered=triggered,
