@@ -8,8 +8,14 @@ from bs4 import BeautifulSoup
 
 from checks import CheckResult, fetch_with_retry
 from checks import section_header as make_section_header
+from checks.line_status import STRIKE_PAT, date_span, fetch_line_statuses
 
 LONDON_TZ = ZoneInfo("Europe/London")
+
+TUBE_LINES = [
+    "bakerloo", "central", "circle", "district", "hammersmith-city", "jubilee",
+    "metropolitan", "northern", "piccadilly", "victoria", "waterloo-city",
+]
 
 MONTH_MAP = {
     "january": 1, "february": 2, "march": 3, "april": 4,
@@ -177,6 +183,61 @@ def _parse_page(soup, url):
     }
 
 
+def _fetch_tfl_strikes(start, end):
+    """Strike notices TfL lists for tube lines between two dates, grouped across lines.
+
+    Returns None if the TfL API request fails, so "none listed" can be told apart from "unknown".
+    """
+    try:
+        statuses = fetch_line_statuses(TUBE_LINES, start, end)
+    except Exception as e:
+        logging.warning(f"Tube strike check: TfL API cross-check failed — {e}")
+        return None
+    grouped = {}
+    for s in statuses:
+        if STRIKE_PAT.search(s["reason"]) and s["periods"]:
+            g = grouped.setdefault(s["reason"], {"reason": s["reason"], "periods": s["periods"], "lines": []})
+            g["lines"].append(s["line"])
+    strikes = sorted(grouped.values(), key=lambda g: min(p[0] for p in g["periods"]))
+    for g in strikes:
+        g["dates"] = date_span(g["periods"])
+        g["lines_text"] = "all tube lines" if len(g["lines"]) == len(TUBE_LINES) else ", ".join(g["lines"])
+    return strikes
+
+
+def _subtitle(data):
+    n = len(data["upcoming_strikes"])
+    if n:
+        return f"{n} date{'s' if n != 1 else ''} upcoming"
+    k = len(data.get("tfl_strikes") or [])
+    return f"{k} strike{'s' if k != 1 else ''} listed by TfL"
+
+
+def _tfl_note(data):
+    """(text, colour) comparing TfL's notices with the scraped dates, or None."""
+    tfl = data.get("tfl_strikes")
+    if data.get("scrape_failed"):
+        return "⚠ tubenotifications.co.uk couldn't be read — showing TfL's notice only.", "#64748b"
+    if tfl is None:
+        return None
+    if data["in_window"]:
+        if tfl:
+            return "✓ Confirmed by TfL: " + "; ".join(f"{g['dates']} ({g['lines_text']})" for g in tfl), "#16a34a"
+        return "Not listed by TfL yet — check tfl.gov.uk.", "#94a3b8"
+    if tfl:
+        return "Listed by TfL but not yet on tubenotifications.co.uk.", "#64748b"
+    return None
+
+
+def _sources(data):
+    sources = []
+    if not data.get("scrape_failed"):
+        sources.append(f"{data['source_url']} (last updated: {data['last_updated'] or 'unknown'})")
+    if data.get("tfl_strikes") is not None:
+        sources.append("TfL Unified API")
+    return " + ".join(sources)
+
+
 def _failure_result():
     plain = "⚠ Tube strike data could not be retrieved — check tfl.gov.uk manually."
     rows_html = make_section_header("🚇 Tube Strikes", "#dc2626") + """
@@ -195,13 +256,23 @@ def _failure_result():
 
 def build_section_rows(data):
     strikes = data["upcoming_strikes"]
-    last_updated = data["last_updated"] or "unknown"
     update_note = data["update_note"]
     line_impact = data.get("line_impact")
     expected_to_run = data.get("expected_to_run")
-    source_url = data["source_url"]
+    tfl = data.get("tfl_strikes")
 
+    # Strikes only TfL knows about are listed first, in the same style as scraped dates
     date_rows = ""
+    if tfl and not data["in_window"]:
+        for g in tfl:
+            date_rows += f"""
+            <tr>
+              <td style="padding:10px 24px;border-bottom:1px solid #f1f5f9">
+                <span style="font-size:13px;font-weight:600;color:#1e293b">{escape(g['dates'])}</span>
+                <span style="font-size:12px;color:#94a3b8;margin-left:6px">TfL &middot; {escape(g['lines_text'])}</span>
+                <div style="font-size:12px;color:#64748b;margin-top:2px">{escape(g['reason'])}</div>
+              </td>
+            </tr>"""
     for s in strikes:
         blurb_html = ""
         if s.get("blurb"):
@@ -212,6 +283,13 @@ def build_section_rows(data):
                 <span style="font-size:13px;font-weight:600;color:#1e293b">{escape(s['day_label'])}</span>
                 {blurb_html}
               </td>
+            </tr>"""
+
+    tfl_note = _tfl_note(data)
+    if tfl_note:
+        date_rows += f"""
+            <tr>
+              <td style="padding:8px 24px 4px;font-size:12px;color:{tfl_note[1]}">{escape(tfl_note[0])}</td>
             </tr>"""
 
     lines_html = ""
@@ -274,10 +352,7 @@ def build_section_rows(data):
           </td>
         </tr>"""
 
-    n = len(strikes)
-    section_header = make_section_header(
-        "🚇 Tube Strikes", "#dc2626", f"{n} date{'s' if n != 1 else ''} upcoming"
-    )
+    section_header = make_section_header("🚇 Tube Strikes", "#dc2626", _subtitle(data))
 
     source_html = f"""
     <tr>
@@ -285,7 +360,7 @@ def build_section_rows(data):
         <table width="100%" cellpadding="0" cellspacing="0">
           <tr>
             <td style="padding:6px 24px 12px;font-size:11px;color:#94a3b8">
-              Source: {escape(source_url)} (last updated: {escape(last_updated)})
+              Source: {escape(_sources(data))}
               &nbsp;&middot;&nbsp; Always check tfl.gov.uk before travelling.
             </td>
           </tr>
@@ -310,18 +385,23 @@ def build_section_rows(data):
 
 def build_plain_section(data):
     strikes = data["upcoming_strikes"]
-    last_updated = data["last_updated"] or "unknown"
     update_note = data["update_note"]
     line_impact = data.get("line_impact")
     expected_to_run = data.get("expected_to_run")
-    source_url = data["source_url"]
+    tfl = data.get("tfl_strikes")
 
-    n = len(strikes)
-    lines = [f"🚇 TUBE STRIKES ({n} date{'s' if n != 1 else ''} upcoming)", ""]
+    lines = [f"🚇 TUBE STRIKES ({_subtitle(data)})", ""]
+    if tfl and not data["in_window"]:
+        for g in tfl:
+            lines.append(f"  {g['dates']} (TfL · {g['lines_text']})")
+            lines.append(f"    {g['reason']}")
     for s in strikes:
         lines.append(f"  {s['day_label']}")
         if s.get("blurb"):
             lines.append(f"    {s['blurb']}")
+    tfl_note = _tfl_note(data)
+    if tfl_note:
+        lines.append(f"  {tfl_note[0]}")
     if line_impact:
         lines.append("")
         lines.append(f"  {line_impact['heading']}")
@@ -336,7 +416,7 @@ def build_plain_section(data):
         lines.append("")
         lines.append(f"  ⚠ {update_note}")
     lines.append("")
-    lines.append(f"  Source: {source_url} (last updated: {last_updated})")
+    lines.append(f"  Source: {_sources(data)}")
     lines.append("  Always check tfl.gov.uk before travelling.")
     return "\n".join(lines)
 
@@ -350,35 +430,45 @@ def run(config) -> CheckResult:
     url = ts_config.get("url", "https://tubenotifications.co.uk/tube-strikes")
     lookahead_days = ts_config.get("lookahead_days", 7)
 
-    logging.info(f"Tube strike check: scraping {url}")
-
-    try:
-        resp = fetch_with_retry(url)
-    except Exception as e:
-        logging.warning(f"Tube strike check: scraping failed — {e}")
-        return _failure_result()
-
-    try:
-        soup = BeautifulSoup(resp.text, "lxml")
-        data = _parse_page(soup, url)
-    except Exception as e:
-        logging.warning(f"Tube strike check: scraping failed — {e}")
-        return _failure_result()
-
     today = datetime.now(LONDON_TZ).date()
     window_end = today + timedelta(days=lookahead_days)
 
-    all_upcoming = [s for s in data["upcoming_strikes"] if s["date"] >= today]
-    in_window = [s for s in all_upcoming if s["date"] <= window_end]
-    data["upcoming_strikes"] = all_upcoming
+    logging.info(f"Tube strike check: scraping {url}")
+    try:
+        resp = fetch_with_retry(url)
+        data = _parse_page(BeautifulSoup(resp.text, "lxml"), url)
+    except Exception as e:
+        logging.warning(f"Tube strike check: scraping failed — {e}")
+        data = None
 
-    if not in_window:
+    # TfL's own strike notices: a second source, so one broken scraper can't hide a strike
+    tfl_strikes = _fetch_tfl_strikes(today, window_end)
+
+    if data is None:
+        if not tfl_strikes:
+            return _failure_result()
+        data = {
+            "upcoming_strikes": [], "last_updated": None, "update_note": None, "line_impact": None,
+            "expected_to_run": None, "source_url": url, "scrape_failed": True,
+        }
+        in_window = []
+    else:
+        all_upcoming = [s for s in data["upcoming_strikes"] if s["date"] >= today]
+        in_window = [s for s in all_upcoming if s["date"] <= window_end]
+        data["upcoming_strikes"] = all_upcoming
+    data["in_window"] = bool(in_window)
+    data["tfl_strikes"] = tfl_strikes
+
+    if not in_window and not tfl_strikes:
         logging.info("Tube strike check: no upcoming strikes in window — section omitted")
         return CheckResult(triggered=False, subject_tag="🚇 Tube Strikes", rows_html="", plain="")
 
-    n = len(all_upcoming)
+    if tfl_strikes and not in_window and not data.get("scrape_failed"):
+        logging.warning("Tube strike check: TfL lists a strike in the window that tubenotifications.co.uk doesn't")
+    n = len(data["upcoming_strikes"])
     logging.info(
-        f"Tube strike check: found {n} upcoming strike date{'s' if n != 1 else ''} ({len(in_window)} within lookahead window)"
+        f"Tube strike check: found {n} upcoming strike date{'s' if n != 1 else ''} ({len(in_window)} within lookahead window); "
+        f"TfL lists {'?' if tfl_strikes is None else len(tfl_strikes)} in window"
     )
 
     return CheckResult(

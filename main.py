@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 import yaml
 
-from checks import air_quality, holidays, tube_strike, weather
+from checks import air_quality, holidays, line_status, tube_strike, weather
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 LOG_FILE = SCRIPT_DIR / "logs" / "digest.log"
@@ -25,7 +25,7 @@ CONFIG_FILE = SCRIPT_DIR / "config.yaml"
 ENV_FILE = SCRIPT_DIR / ".env"
 LONDON_TZ = ZoneInfo("Europe/London")
 
-CHECKS = [weather, air_quality, holidays, tube_strike]
+CHECKS = [weather, air_quality, holidays, line_status, tube_strike]
 
 
 def setup_logging(verbose=False):
@@ -162,7 +162,7 @@ def main():
     parser.add_argument("--verbose", action="store_true", help="Debug logging")
     parser.add_argument(
         "--check",
-        choices=["air_quality", "holidays", "tube_strike", "weather"],
+        choices=["air_quality", "holidays", "line_status", "tube_strike", "weather"],
         help="Run only one check",
     )
     args = parser.parse_args()
@@ -190,7 +190,13 @@ def main():
     now = datetime.now(LONDON_TZ)
     logging.info("Starting daily digest")
 
-    check_map = {"air_quality": air_quality, "holidays": holidays, "tube_strike": tube_strike, "weather": weather}
+    check_map = {
+        "air_quality": air_quality,
+        "holidays": holidays,
+        "line_status": line_status,
+        "tube_strike": tube_strike,
+        "weather": weather,
+    }
     to_run = [check_map[args.check]] if args.check else CHECKS
 
     results = []

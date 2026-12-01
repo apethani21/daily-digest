@@ -49,6 +49,11 @@ holidays:
     - tz: "America/New_York"
       label: "New York"
 
+line_status:
+  lines: ["jubilee"]  # TfL line ids, e.g. jubilee, victoria, elizabeth, dlr
+  lookahead_days: 7
+  enabled: true
+
 tube_strike:
   url: "https://tubenotifications.co.uk/tube-strikes"
   lookahead_days: 7
